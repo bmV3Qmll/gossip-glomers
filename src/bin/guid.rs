@@ -1,4 +1,4 @@
-use flyio::Handle;
+use flyio::{Handle, Message};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,13 +16,19 @@ enum GuidResponse {
 struct GuidHandler;
 
 impl Handle for GuidHandler {
-    type PayloadRequest = GuidRequest;
-    type PayloadResponse = GuidResponse;
+    type Request = GuidRequest;
 
-    fn handle(&self, _: Self::PayloadRequest) -> Vec<Self::PayloadResponse> {
-        vec![GuidResponse::GenerateOk {
-            id: uuid::Uuid::now_v7().to_string(),
-        }]
+    fn handle(&self, request: Message<serde_json::Value>) -> anyhow::Result<()> {
+        let GuidRequest::Generate = self.convert(request.body.payload)?;
+        flyio::node().response(
+            &request.src,
+            request.body.id,
+            Box::new(GuidResponse::GenerateOk {
+                id: uuid::Uuid::now_v7().to_string(),
+            }),
+        )?;
+
+        Ok(())
     }
 }
 

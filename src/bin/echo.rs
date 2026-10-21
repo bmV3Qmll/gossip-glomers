@@ -1,4 +1,4 @@
-use flyio::Handle;
+use flyio::{Handle, Message};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,12 +16,17 @@ enum EchoResponse {
 struct EchoHandler;
 
 impl Handle for EchoHandler {
-    type PayloadRequest = EchoRequest;
-    type PayloadResponse = EchoResponse;
+    type Request = EchoRequest;
 
-    fn handle(&self, request: Self::PayloadRequest) -> Vec<Self::PayloadResponse> {
-        let EchoRequest::Echo { echo } = request;
-        vec![EchoResponse::EchoOk { echo }]
+    fn handle(&self, request: Message<serde_json::Value>) -> anyhow::Result<()> {
+        let EchoRequest::Echo { echo } = self.convert(request.body.payload)?;
+        flyio::node().response(
+            &request.src,
+            request.body.id,
+            Box::new(EchoResponse::EchoOk { echo }),
+        )?;
+
+        Ok(())
     }
 }
 

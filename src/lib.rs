@@ -1,41 +1,163 @@
 use anyhow::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::{self, BufRead, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Sender},
-        OnceLock,
+        mpsc::{self, Sender, TryRecvError},
+        Mutex, Once, OnceLock,
     },
     thread::{self, JoinHandle},
 };
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Message<Payload> {
-    src: String,
+pub struct Message<Payload> {
+    pub src: String,
     #[serde(rename = "dest")]
     dst: String,
-    body: MessageBody<Payload>,
+    pub body: MessageBody<Payload>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct MessageBody<Payload> {
+pub struct MessageBody<Payload> {
     #[serde(rename = "msg_id")]
-    id: usize,
-    in_reply_to: Option<usize>,
+    pub id: usize,
+    pub in_reply_to: Option<usize>,
 
     #[serde(flatten)]
-    payload: Payload,
+    pub payload: Payload,
 }
 
-type Response = Box<dyn erased_serde::Serialize + Send>;
+type Output = Box<dyn erased_serde::Serialize + Send>;
+
+pub trait Handle {
+    type Request: DeserializeOwned;
+
+    fn handle(&self, request: Message<serde_json::Value>) -> anyhow::Result<()>;
+
+    fn convert(&self, json: serde_json::Value) -> anyhow::Result<Self::Request> {
+        serde_json::from_value(json).context("Unexpected message type for handler")
+    }
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub node_id: String,
+    _neighbor: Vec<String>,
+    counter: AtomicUsize,
+    sender: Sender<Message<Output>>,
+    pending: Mutex<HashMap<usize, Sender<Message<serde_json::Value>>>>,
+}
+
+impl Node {
+    fn new(
+        metadata: Message<InitRequest>,
+        sender: Sender<Message<Output>>,
+    ) -> anyhow::Result<Self> {
+        let InitRequest::Init {
+            node_id,
+            mut node_ids,
+        } = metadata.body.payload;
+        node_ids.retain(|id| id != node_id.as_str());
+        let node = Node {
+            node_id: node_id.clone(),
+            _neighbor: node_ids,
+            counter: AtomicUsize::new(0),
+            sender,
+            pending: Mutex::new(HashMap::new()),
+        };
+
+        node.response(
+            &metadata.src,
+            metadata.body.id,
+            Box::new(InitResponse::InitOk),
+        )?;
+        Ok(node)
+    }
+
+    fn get_msg_id(&self) -> usize {
+        self.counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn construct_message(
+        &self,
+        id: usize,
+        dst: &str,
+        in_reply_to: Option<usize>,
+        payload: Output,
+    ) -> Message<Output> {
+        let body = MessageBody {
+            id,
+            in_reply_to,
+            payload,
+        };
+
+        Message {
+            src: self.node_id.clone(),
+            dst: dst.to_string(),
+            body,
+        }
+    }
+
+    pub fn response(&self, dst: &str, in_reply_to: usize, payload: Output) -> anyhow::Result<()> {
+        let msg = self.construct_message(self.get_msg_id(), dst, Some(in_reply_to), payload);
+        self.sender
+            .send(msg)
+            .map_err(|_| anyhow::anyhow!("Failed to send message to writer thread"))?;
+        Ok(())
+    }
+
+    pub fn request<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
+    where
+        H: Handle + Send + 'static,
+        P: Serialize + Send + 'static + Clone,
+    {
+        let id = self.get_msg_id();
+        let (tx, rx) = mpsc::channel::<Message<serde_json::Value>>();
+        thread::spawn(move || loop {
+            match rx.try_recv() {
+                Ok(resp) => {
+                    callback_handler.handle(resp).unwrap();
+                }
+                Err(TryRecvError::Empty) => {
+                    let payload: Output = Box::new(payload.clone());
+                    let node = node();
+                    let msg = node.construct_message(id, &dst, None, payload);
+                    node.sender.send(msg).unwrap();
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+
+            thread::sleep(std::time::Duration::from_millis(300));
+        });
+
+        self.pending.lock().unwrap().insert(id, tx);
+
+        Ok(())
+    }
+
+    fn run<H: Handle>(&self, msg: Message<serde_json::Value>, handler: &H) -> anyhow::Result<()> {
+        if let Some(reply) = msg.body.in_reply_to {
+            if let Some(tx) = self.pending.lock().unwrap().remove(&reply) {
+                tx.send(msg)
+                    .map_err(|_| anyhow::anyhow!("Failed to send message to callback handler"))?;
+                drop(tx);
+            }
+        } else {
+            handler.handle(msg)?;
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum InitRequest {
     Init {
         node_id: String,
-        node_ids: Option<Vec<String>>,
+        node_ids: Vec<String>,
     },
 }
 
@@ -45,105 +167,44 @@ enum InitResponse {
     InitOk,
 }
 
-#[derive(Debug)]
-pub struct Node {
-    node_id: String,
-    pub other_ids: Vec<String>,
-    counter: AtomicUsize,
-    sender: Sender<Message<Response>>,
-}
-
-impl Node {
-    fn new(metadata: &mut InitRequest, sender: Sender<Message<Response>>) -> Self {
-        let InitRequest::Init { node_id, node_ids } = metadata;
-        let mut other_ids = node_ids.take().expect("Node ids are always sent");
-        other_ids.retain(|id| id != node_id);
-        return Node {
-            node_id: node_id.clone(),
-            other_ids,
-            counter: AtomicUsize::new(0),
-            sender,
-        };
-    }
-
-    fn get_msg_id(&self) -> usize {
-        self.counter.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub fn send(&self, in_reply_to: Option<usize>, dst: String, payload: Response) {
-        let body = MessageBody {
-            id: self.get_msg_id(),
-            in_reply_to,
-            payload,
-        };
-
-        let msg = Message {
-            src: self.node_id.clone(),
-            dst,
-            body,
-        };
-
-        self.sender.send(msg).unwrap();
-    }
-
-    fn run<H: Handle>(&self, msg: Message<H::PayloadRequest>, handler: &H) {
-        for payload in handler.handle(msg.body.payload) {
-            self.send(Some(msg.body.id), msg.src.clone(), Box::new(payload));
-        }
-    }
-}
-
-pub trait Handle {
-    type PayloadRequest: DeserializeOwned;
-    type PayloadResponse: Serialize + Send + 'static;
-
-    fn handle(&self, request: Self::PayloadRequest) -> Vec<Self::PayloadResponse>;
-}
-
-struct InitHanlder;
-
-impl Handle for InitHanlder {
-    type PayloadRequest = InitRequest;
-    type PayloadResponse = InitResponse;
-
-    fn handle(&self, _: Self::PayloadRequest) -> Vec<Self::PayloadResponse> {
-        vec![InitResponse::InitOk]
-    }
-}
-
-const INIT_HANDLER: InitHanlder = InitHanlder;
-
 static NODE: OnceLock<Node> = OnceLock::new();
+static INIT: Once = Once::new();
+
+fn ensure_init() {
+    INIT.call_once(|| init_node().unwrap());
+}
 
 pub fn node() -> &'static Node {
-    NODE.get().expect("Node not initialized")
+    ensure_init();
+    NODE.get()
+        .expect("Initialized node just above, so this should never fail")
+}
+
+fn init_node() -> anyhow::Result<()> {
+    let mut init_str = String::new();
+    let _ = io::stdin().read_line(&mut init_str)?;
+    let init_msg: Message<InitRequest> =
+        serde_json::from_str(&init_str).context("First request is always init")?;
+    let (tx, _) = spawn_writer();
+    NODE.set(Node::new(init_msg, tx)?)
+        .expect("Node is initialized once here only");
+    Ok(())
 }
 
 pub fn serve<H: Handle>(handler: &H) -> anyhow::Result<()> {
-    let mut input = io::stdin().lock().lines();
-    // TODO: handle writer thread termination?
-    let (tx, _) = spawn_writer();
-
-    let mut init_msg: Message<InitRequest> =
-        serde_json::from_str(&input.next().expect("No message received")?)
-            .context("First request is always init")?;
-    NODE.set(Node::new(&mut init_msg.body.payload, tx))
-        .expect("Node is initialized once here only");
-    let node = node();
-    node.run(init_msg, &INIT_HANDLER);
-
-    for line in input {
-        let msg = line.context("Can't read message")?;
-        let request: Message<H::PayloadRequest> =
-            serde_json::from_str(&msg).context("Can't deserialize message")?;
-        node.run(request, handler)
+    ensure_init();
+    for line in io::stdin().lock().lines() {
+        let msg = line.context("Can't read message from stdin")?;
+        let request: Message<serde_json::Value> =
+            serde_json::from_str(&msg).context("Can't deserialize message to JSON")?;
+        node().run(request, handler)?;
     }
 
     Ok(())
 }
 
-fn spawn_writer() -> (Sender<Message<Response>>, JoinHandle<io::Result<()>>) {
-    let (tx, rx) = mpsc::channel::<Message<Response>>();
+fn spawn_writer() -> (Sender<Message<Output>>, JoinHandle<io::Result<()>>) {
+    let (tx, rx) = mpsc::channel::<Message<Output>>();
     let handle = thread::spawn(move || {
         let mut output = io::stdout().lock();
         for msg in rx {
