@@ -21,7 +21,7 @@ pub struct Message<Payload> {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MessageBody<Payload> {
-    #[serde(rename = "msg_id")]
+    #[serde(rename = "msg_id", default)]
     pub id: usize,
     pub in_reply_to: Option<usize>,
 
@@ -108,7 +108,7 @@ impl Node {
         Ok(())
     }
 
-    pub fn request<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
+    pub fn request_retry<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
     where
         H: Handle + Send + 'static,
         P: Serialize + Send + 'static + Clone,
@@ -133,6 +133,29 @@ impl Node {
         });
 
         self.pending.lock().unwrap().insert(id, tx);
+
+        Ok(())
+    }
+
+    pub fn request_once<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
+    where
+        H: Handle + Send + 'static,
+        P: Serialize + Send + 'static,
+    {
+        let id = self.get_msg_id();
+        let (tx, rx) = mpsc::channel::<Message<serde_json::Value>>();
+        thread::spawn(move || {
+            let resp = rx.recv().unwrap();
+            callback_handler.handle(resp).unwrap();
+        });
+
+        self.pending.lock().unwrap().insert(id, tx);
+
+        let payload: Output = Box::new(payload);
+        let msg = self.construct_message(id, &dst, None, payload);
+        self.sender
+            .send(msg)
+            .map_err(|_| anyhow::anyhow!("Failed to send message to writer thread"))?;
 
         Ok(())
     }
@@ -195,6 +218,7 @@ pub fn serve<H: Handle>(handler: &H) -> anyhow::Result<()> {
     ensure_init();
     for line in io::stdin().lock().lines() {
         let msg = line.context("Can't read message from stdin")?;
+        eprintln!("Received: {msg}");
         let request: Message<serde_json::Value> =
             serde_json::from_str(&msg).context("Can't deserialize message to JSON")?;
         node().run(request, handler)?;

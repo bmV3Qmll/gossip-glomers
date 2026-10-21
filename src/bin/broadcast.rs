@@ -148,7 +148,7 @@ fn gossip_to_neighbors(value: usize, src: &str) -> anyhow::Result<()> {
         .map(String::as_str)
         .filter(|&id| id != src);
     for neighbor in neighbors {
-        node.request(
+        node.request_retry(
             neighbor.to_string(),
             GossipRequest::Gossip { message: value },
             EmptyHandler,
