@@ -1,8 +1,17 @@
-use std::{sync::{atomic::{AtomicUsize, Ordering}, Arc}, thread};
 use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 use flyio::{Handle, Message};
 use serde::{Deserialize, Serialize};
+
+const SEQ_KV: &str = "seq-kv";
+const VALUE_KEY: &str = "n";
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -36,26 +45,33 @@ impl CounterHandler {
                 let to_add = delta != 0;
                 let (from, to) = if to_add {
                     (current, current + delta)
-                } else { (0, 0) };
-                flyio::node().request_once(
-                    "seq-kv".to_string(),
-                    SeqKvRequest::Cas { 
-                        key: "n".to_string(),
-                        from,
-                        to,
-                        create_if_not_exists: to_add,
-                    },
-                    SyncHandler {
-                        last_seen: Arc::clone(&sync_last_seen),
-                        accumulation: Arc::clone(&sync_accumulation),
-                        current,
-                        delta,
-                    },
-                ).unwrap();
+                } else {
+                    (0, 0)
+                };
+                flyio::node()
+                    .request_once(
+                        SEQ_KV.to_string(),
+                        SeqKvRequest::Cas {
+                            key: VALUE_KEY.to_string(),
+                            from,
+                            to,
+                            create_if_not_exists: to_add,
+                        },
+                        SyncHandler {
+                            last_seen: Arc::clone(&sync_last_seen),
+                            accumulation: Arc::clone(&sync_accumulation),
+                            current,
+                            delta,
+                        },
+                    )
+                    .unwrap();
                 std::thread::sleep(Duration::from_millis(rand::random_range(200..=400)));
             }
         });
-        Self { last_seen, accumulation }
+        Self {
+            last_seen,
+            accumulation,
+        }
     }
 }
 
@@ -69,16 +85,12 @@ impl Handle for CounterHandler {
                 self.accumulation.fetch_add(delta, Ordering::Relaxed);
                 CounterResponse::AddOk
             }
-            CounterRequest::Read => {
-                CounterResponse::ReadOk { value: self.last_seen.load(Ordering::Relaxed) }
-            }
+            CounterRequest::Read => CounterResponse::ReadOk {
+                value: self.last_seen.load(Ordering::Relaxed),
+            },
         };
 
-        flyio::node().response(
-            &request.src,
-            request.body.id,
-            Box::new(resp),
-        )?;
+        flyio::node().response(&request.src, request.body.id, Box::new(resp))?;
 
         Ok(())
     }
@@ -87,7 +99,12 @@ impl Handle for CounterHandler {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SeqKvRequest {
-    Cas { key: String, from: usize, to: usize, create_if_not_exists: bool },
+    Cas {
+        key: String,
+        from: usize,
+        to: usize,
+        create_if_not_exists: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]

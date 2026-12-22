@@ -1,12 +1,12 @@
 use anyhow::Context;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Write},
     sync::{
+        Mutex, Once, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Sender, TryRecvError},
-        Mutex, Once, OnceLock,
     },
     thread::{self, JoinHandle},
 };
@@ -44,6 +44,7 @@ pub trait Handle {
 #[derive(Debug)]
 pub struct Node {
     pub node_id: String,
+    pub node_ids: Vec<String>,
     _neighbor: Vec<String>,
     counter: AtomicUsize,
     sender: Sender<Message<Output>>,
@@ -59,10 +60,14 @@ impl Node {
             node_id,
             mut node_ids,
         } = metadata.body.payload;
-        node_ids.retain(|id| id != node_id.as_str());
+        node_ids.sort();
+        node_ids.dedup();
+        let mut neighbors = node_ids.clone();
+        neighbors.retain(|id| id != node_id.as_str());
         let node = Node {
             node_id: node_id.clone(),
-            _neighbor: node_ids,
+            node_ids,
+            _neighbor: neighbors,
             counter: AtomicUsize::new(0),
             sender,
             pending: Mutex::new(HashMap::new()),
@@ -108,48 +113,58 @@ impl Node {
         Ok(())
     }
 
-    pub fn request_retry<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
+    pub fn request_retry<H, P>(
+        &self,
+        dst: String,
+        payload: P,
+        callback_handler: H,
+    ) -> anyhow::Result<()>
     where
         H: Handle + Send + 'static,
         P: Serialize + Send + 'static + Clone,
     {
         let id = self.get_msg_id();
         let (tx, rx) = mpsc::channel::<Message<serde_json::Value>>();
-        thread::spawn(move || loop {
-            match rx.try_recv() {
-                Ok(resp) => {
-                    callback_handler.handle(resp).unwrap();
-                }
-                Err(TryRecvError::Empty) => {
-                    let payload: Output = Box::new(payload.clone());
-                    let node = node();
-                    let msg = node.construct_message(id, &dst, None, payload);
-                    node.sender.send(msg).unwrap();
-                }
-                Err(TryRecvError::Disconnected) => break,
-            }
-
-            thread::sleep(std::time::Duration::from_millis(300));
-        });
-
         self.pending.lock().unwrap().insert(id, tx);
+        thread::spawn(move || {
+            loop {
+                match rx.try_recv() {
+                    Ok(resp) => {
+                        callback_handler.handle(resp).unwrap();
+                    }
+                    Err(TryRecvError::Empty) => {
+                        let payload: Output = Box::new(payload.clone());
+                        let node = node();
+                        let msg = node.construct_message(id, &dst, None, payload);
+                        node.sender.send(msg).unwrap();
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                }
+
+                thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
 
         Ok(())
     }
 
-    pub fn request_once<H, P>(&self, dst: String, payload: P, callback_handler: H) -> anyhow::Result<()>
+    pub fn request_once<H, P>(
+        &self,
+        dst: String,
+        payload: P,
+        callback_handler: H,
+    ) -> anyhow::Result<()>
     where
         H: Handle + Send + 'static,
         P: Serialize + Send + 'static,
     {
         let id = self.get_msg_id();
         let (tx, rx) = mpsc::channel::<Message<serde_json::Value>>();
+        self.pending.lock().unwrap().insert(id, tx);
         thread::spawn(move || {
             let resp = rx.recv().unwrap();
             callback_handler.handle(resp).unwrap();
         });
-
-        self.pending.lock().unwrap().insert(id, tx);
 
         let payload: Output = Box::new(payload);
         let msg = self.construct_message(id, &dst, None, payload);
