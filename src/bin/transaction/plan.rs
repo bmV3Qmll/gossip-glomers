@@ -1,23 +1,24 @@
-use flyio::{Handle, Message};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use anyhow::{anyhow, ensure, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Op {
-    #[serde(rename = "r")] Read,
-    #[serde(rename = "w")] Write
+pub(crate) enum Op {
+    #[serde(rename = "r")]
+    Read,
+    #[serde(rename = "w")]
+    Write,
 }
 
-type TxnOp = (Op, usize, Option<usize>);
+pub(crate) type TxnOp = (Op, usize, Option<usize>);
 
 #[derive(Debug)]
-struct TransactionPlan {
+pub(crate) struct TransactionPlan {
     // (operation index, key)
-    query: Vec<(usize, usize)>,
+    pub(crate) query: Vec<(usize, usize)>,
 
     // (key, value)
-    writes: Vec<(usize, usize)>,
+    pub(crate) writes: Vec<(usize, usize)>,
 
     // (operation index, original operation with its resolved value)
     resolution: Vec<(usize, TxnOp)>,
@@ -26,8 +27,7 @@ struct TransactionPlan {
 }
 
 impl TransactionPlan {
-
-    fn new(txn: &[TxnOp]) -> Self {
+    pub(crate) fn new(txn: &[TxnOp]) -> Self {
         let mut query = Vec::new();
         let mut writes = Vec::new();
         let mut resolution = Vec::new();
@@ -47,7 +47,7 @@ impl TransactionPlan {
                         Some(value) => resolution.push((index, (Op::Read, key, Some(value)))),
 
                         // No preceding write: resolve from the DB snapshot.
-                        None => query.push((index, key))
+                        None => query.push((index, key)),
                     }
                 }
 
@@ -75,7 +75,7 @@ impl TransactionPlan {
         }
     }
 
-    fn finish(self, query_values: Vec<Option<usize>>) -> Result<Vec<TxnOp>> {
+    pub(crate) fn finish(self, query_values: Vec<Option<usize>>) -> Result<Vec<TxnOp>> {
         ensure!(
             query_values.len() == self.query.len(),
             "Expected {} query results, got {}",
@@ -113,93 +113,10 @@ impl TransactionPlan {
             .into_iter()
             .enumerate()
             .map(|(index, operation)| {
-                operation.ok_or_else(|| {
-                    anyhow!("Operation at index {index} was not resolved")
-                })
+                operation.ok_or_else(|| anyhow!("Operation at index {index} was not resolved"))
             })
             .collect()
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum TransactionRequest {
-    Txn { txn: Vec<(Op, usize, Option<usize>)> },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum TransactionResponse {
-    TxnOk { txn: Vec<(Op, usize, Option<usize>)> },
-}
-
-struct TransactionHandler;
-
-impl Handle for TransactionHandler {
-    type Request = TransactionRequest;
-
-    fn handle(&self, request: Message<serde_json::Value>) -> anyhow::Result<()> {
-        let TransactionRequest::Txn { txn } = self.convert(request.body.payload)?;
-        let plan = TransactionPlan::new(&txn);
-        todo!();
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum KvRequest {
-    Read {
-        key: String,
-    },
-    Cas {
-        key: String,
-        from: usize,
-        to: usize,
-        create_if_not_exists: bool,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum KvResponse {
-    ReadOk { value: usize },
-    CasOk,
-    Error { code: usize, text: String },
-}
-
-struct CommitHandler;
-
-impl Handle for CommitHandler {
-    type Request = KvResponse;
-
-    fn handle(&self, request: Message<serde_json::Value>) -> anyhow::Result<()> {
-        let resp = self.convert(request.body.payload)?;
-        let result = match resp {
-            KvResponse::ReadOk { value } => Some(value),
-            KvResponse::CasOk => None,
-            KvResponse::Error { code: 22, text } => {
-                extract_current_from_precondition_error_message(&text)
-            }
-            KvResponse::Error { code: 20, .. } => {
-                eprint!("key does not exist");
-                None
-            }
-            other => anyhow::bail!("unexpected kv read response: {other:?}"),
-        };
-
-        todo!();
-    }
-}
-
-fn extract_current_from_precondition_error_message(text: &str) -> Option<usize> {
-    text.split_whitespace()
-        .nth(2)
-        .and_then(|s| s.parse::<usize>().ok())
-}
-
-fn main() {
-    let handler = TransactionHandler;
-    flyio::serve(&handler).unwrap();
 }
 
 #[cfg(test)]
@@ -216,33 +133,15 @@ mod tests {
 
     #[test]
     fn test_new_partitions_transaction() {
-        let txn = vec![
-            read(1),
-            write(1, 6),
-            write(2, 9),
-            read(3),
-            read(1),
-        ];
+        let txn = vec![read(1), write(1, 6), write(2, 9), read(3), read(1)];
 
         let plan = TransactionPlan::new(&txn);
 
         // Reads not satisfied by preceding writes.
-        assert_eq!(
-            plan.query,
-            vec![
-                (0, 1),
-                (3, 3),
-            ]
-        );
+        assert_eq!(plan.query, vec![(0, 1), (3, 3),]);
 
         // All writes must be included in the WAL batch.
-        assert_eq!(
-            plan.writes,
-            vec![
-                (1, 6),
-                (2, 9),
-            ]
-        );
+        assert_eq!(plan.writes, vec![(1, 6), (2, 9),]);
 
         // Writes and locally-resolved reads.
         assert_eq!(
@@ -259,11 +158,7 @@ mod tests {
 
     #[test]
     fn test_new_uses_latest_local_write() {
-        let txn = vec![
-            write(1, 6),
-            write(1, 7),
-            read(1),
-        ];
+        let txn = vec![write(1, 6), write(1, 7), read(1)];
 
         let plan = TransactionPlan::new(&txn);
 
@@ -271,13 +166,7 @@ mod tests {
         assert!(plan.query.is_empty());
 
         // Both writes must still be persisted.
-        assert_eq!(
-            plan.writes,
-            vec![
-                (1, 6),
-                (1, 7),
-            ]
-        );
+        assert_eq!(plan.writes, vec![(1, 6), (1, 7),]);
 
         // The read observes the latest write.
         assert_eq!(
@@ -292,22 +181,13 @@ mod tests {
 
     #[test]
     fn test_finish_merges_query_results() {
-        let txn = vec![
-            read(1),
-            write(1, 6),
-            write(2, 9),
-            read(3),
-            read(1),
-        ];
+        let txn = vec![read(1), write(1, 6), write(2, 9), read(3), read(1)];
 
         let plan = TransactionPlan::new(&txn);
 
         // DB results correspond to plan.query order:
         // key 1 does not exist; key 3 contains 3.
-        let query_values = vec![
-            None,
-            Some(3),
-        ];
+        let query_values = vec![None, Some(3)];
 
         let result = plan.finish(query_values).unwrap();
 
@@ -325,10 +205,7 @@ mod tests {
 
     #[test]
     fn test_finish_rejects_wrong_query_result_count() {
-        let txn = vec![
-            read(1),
-            read(2),
-        ];
+        let txn = vec![read(1), read(2)];
 
         let plan = TransactionPlan::new(&txn);
 
