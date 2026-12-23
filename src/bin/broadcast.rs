@@ -106,7 +106,6 @@ impl Handle for BroadcastHandler<'_> {
         };
 
         flyio::node().response(&request.src, request.body.id, Box::new(resp))?;
-
         Ok(())
     }
 }
